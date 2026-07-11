@@ -1,48 +1,68 @@
-# Architecture
+# Architecture: 네 개의 과금 위험 경계
 
-이 문서는 AI Usage Billing Gateway의 README 수준 전체 구조를 설명합니다.
-목표는 API key 인증부터 gateway idempotency, quota reservation, invoice, webhook,
-ledger, audit persistence까지 이어지는 핵심 흐름과 검증 경계를 한 번에 확인하는 것입니다.
+이 프로젝트는 운영 배포 토폴로지를 재현하지 않습니다. 한 요청이 여러 번 도착했을 때 사용량, 결제 상태와 원장이 어긋나지 않는지를 네 경계로 나눠 검증합니다.
 
-![AI Usage Billing Gateway 전체 아키텍처](assets/architecture/overall-architecture.svg)
+![API Key, usage retry, webhook, refund와 ledger의 위험 경계](assets/architecture/billing-risk-map.png)
 
-> 이 다이어그램은 구현된 핵심 흐름과 검증 대상 경계를 설명하기 위한 단순화된 구조도이며, 운영 배포 토폴로지나 production SLO를 주장하지 않습니다.
+[편집 가능한 diagrams.net 원본](assets/architecture/billing-risk-map.drawio)
 
-## 핵심 흐름
+## 그림 설명
 
-1. Client는 `X-API-Key`와 `Idempotency-Key`로 Gateway API를 호출합니다.
-2. API Key Auth는 raw key를 저장하지 않고 prefix/hash 기반으로 인증합니다.
-3. Gateway API는 retry idempotency를 먼저 확인한 뒤 Redis Rate Limit과 Quota Reservation을 통과합니다.
-4. Quota Reservation은 Usage Event Service의 usage 저장과 같은 경계에서 월별 사용량을 예약합니다.
-5. Usage Event Service는 Usage 데이터를 PostgreSQL에 기록합니다.
-6. Invoice Scheduler는 저장된 usage와 subscription 정보를 기준으로 invoice 생성을 재시도 가능하게 수행합니다.
-7. Payment Provider의 webhook은 Webhook Handler에서 signature, duplicate, conflict 경계를 통과합니다.
-8. Ledger Service는 invoice/payment/refund 흐름을 append-only ledger entry로 기록합니다.
-9. Audit Metadata Sanitizer는 secret 계열 metadata를 `[REDACTED]` 처리한 뒤 Audit Log에 저장합니다.
+1. API Key 원문은 생성 응답에서 한 번만 보이고 DB에는 prefix와 hash가 남습니다.
+2. Usage request는 organization과 idempotency key로 reserve합니다. request hash가 같으면 기존 결과를, 다르면 conflict를 반환합니다.
+3. Webhook은 HMAC signature를 확인한 뒤 provider event ID와 payload hash로 duplicate와 conflict를 나눕니다.
+4. Refund는 invoice row를 잠그고 captured balance 안에서 처리합니다. ledger는 기존 row를 고치지 않고 reversal group을 추가합니다.
+5. PostgreSQL unique constraint, transaction과 row lock이 위 경계의 최종 동시성 방어선입니다.
 
-## 데이터 경계
+## 데이터 흐름
 
-| 데이터 | 최종 저장 위치 | 설명 |
+### Gateway / Usage
+
+```text
+Client
+  → X-API-Key hash 인증
+  → organization-scoped idempotency 확인
+  → usage event + quota counter를 같은 transaction에서 기록
+  → Redis fixed-window rate limit
+  → mock response
+```
+
+Gateway retry와 명시적 usage ingestion은 key namespace를 분리합니다. duplicate는 quota와 rate limit 검사보다 먼저 기존 event를 찾습니다. 응답을 잃은 retry가 이미 기록된 요청 때문에 다른 실패로 바뀌지 않게 하기 위해서입니다.
+
+### Invoice / Payment / Refund
+
+```text
+Stored usage
+  → organization + billing period invoice
+  → signed mock webhook
+  → payment 상태
+  → balanced ledger group
+  → refund reversal group
+```
+
+Invoice 생성은 organization과 billing period unique constraint로 수렴합니다. Webhook은 provider event를 먼저 reserve하며, invoice의 amount와 currency를 확인합니다. 환불은 captured amount를 넘지 않는 범위에서만 새 reversal group을 기록합니다.
+
+### Audit
+
+조직 변경, API Key 생성·폐기, invoice, webhook과 ledger group 생성을 audit log에 남깁니다. 저장 직전 sanitizer가 API key, authorization, token, secret, password, signature, cookie 계열 metadata를 중첩 구조까지 순회해 `[REDACTED]`로 바꿉니다.
+
+## 저장 경계
+
+| 데이터 | 저장소 | 핵심 제약 |
 | --- | --- | --- |
-| Usage | PostgreSQL | gateway/usage idempotency key, metric, quantity, metadata |
-| Invoice | PostgreSQL | organization과 billing period 기준 idempotent invoice |
-| Ledger | PostgreSQL | invoice, payment, refund의 append-only double-entry 기록 |
-| Audit | PostgreSQL | 보안/과금/조직 변경 이벤트와 sanitized metadata |
+| API Key | PostgreSQL | raw key 미저장, prefix/hash 저장 |
+| Usage | PostgreSQL | organization + idempotency key unique |
+| Quota | PostgreSQL | organization + metric + UTC month counter |
+| Webhook | PostgreSQL | provider event ID unique, payload hash 비교 |
+| Ledger | PostgreSQL | append-only trigger, balanced group |
+| Audit | PostgreSQL | append-only trigger, secret metadata redaction |
+| Rate limit | Redis | API Key 단위 fixed window, 장애 시 fail-closed |
 
-## 설계 판단
+## 경계 밖
 
-| 판단 | 이유 | 검증 상태 |
-| --- | --- | --- |
-| raw API key 미저장 | key 유출 시 blast radius를 줄이고 audit metadata 노출을 막기 위함 | 시나리오 검증 |
-| organization-scoped idempotency | tenant 간 retry key 충돌 없이 중복 과금을 방지하기 위함 | 시나리오 검증 |
-| quota reservation과 usage insert 결합 | usage만 저장되거나 quota만 증가하는 불일치를 줄이기 위함 | 시나리오 검증 |
-| Redis rate limit fail-closed | rate limiter 장애 시 무제한 gateway 호출을 허용하지 않기 위함 | 시나리오 검증 |
-| webhook event idempotency | payment provider의 duplicate delivery와 payload conflict를 분리하기 위함 | 시나리오 검증 |
-| append-only ledger/audit | 과금 상태와 보안 이벤트의 사후 추적성을 보존하기 위함 | 시나리오 검증 |
+- 실제 AI provider와 PG 네트워크
+- production cluster, multi-region topology, SLO
+- distributed invoice scheduling과 quota reconciliation
+- 회계 기준 준수
 
-## Claim Boundary
-
-- 실제 AI provider 호출을 주장하지 않습니다.
-- 실제 PG 연동을 주장하지 않습니다.
-- 운영 배포 topology, production throughput, latency, error-rate SLO를 주장하지 않습니다.
-- 현재 다이어그램은 코드와 테스트로 검증하는 핵심 backend boundary를 설명하기 위한 문서입니다.
+구현 세부는 [`DESIGN.md`](DESIGN.md), 테스트와 claim의 연결은 [`TESTING.md`](TESTING.md)에서 확인할 수 있습니다.

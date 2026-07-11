@@ -1,0 +1,22 @@
+<mxfile host="app.diagrams.net" modified="2026-07-11T00:00:00.000Z" agent="Codex" version="30.3.6">
+  <diagram id="billing-risk-map" name="Billing Risk Map">
+    <mxGraphModel dx="1160" dy="560" grid="1" gridSize="10" guides="1" tooltips="1" connect="1" arrows="1" fold="1" page="1" pageScale="1" pageWidth="1160" pageHeight="560" math="0" shadow="0">
+      <root>
+        <mxCell id="0"/>
+        <mxCell id="1" parent="0"/>
+        <mxCell id="title" value="과금 경계에서 먼저 깨지는 네 지점" style="text;html=1;strokeColor=none;fillColor=none;fontSize=27;fontStyle=1;fontColor=#1f2328;align=left;" vertex="1" parent="1"><mxGeometry x="48" y="32" width="620" height="40" as="geometry"/></mxCell>
+        <mxCell id="subtitle" value="같은 요청이 다시 와도 사용량과 금액은 한 번만 바뀌어야 합니다." style="text;html=1;strokeColor=none;fillColor=none;fontSize=17;fontColor=#59636e;align=left;" vertex="1" parent="1"><mxGeometry x="48" y="76" width="720" height="30" as="geometry"/></mxCell>
+        <mxCell id="key" value="1  API Key&lt;br&gt;&lt;font style=&quot;font-size:16px;color:#59636e&quot;&gt;위험: 원문 유출&lt;br&gt;경계: 1회 반환 + hash 저장&lt;/font&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#ffffff;strokeColor=#8c959f;strokeWidth=2;fontSize=20;fontStyle=1;fontColor=#1f2328;align=left;spacingLeft=18;" vertex="1" parent="1"><mxGeometry x="48" y="164" width="238" height="142" as="geometry"/></mxCell>
+        <mxCell id="usage" value="2  사용량 재시도&lt;br&gt;&lt;font style=&quot;font-size:16px;color:#59636e&quot;&gt;위험: 중복 사용량·할당량&lt;br&gt;경계: key + request hash&lt;/font&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#eef4ff;strokeColor=#2457d6;strokeWidth=2;fontSize=20;fontStyle=1;fontColor=#1f2328;align=left;spacingLeft=18;" vertex="1" parent="1"><mxGeometry x="322" y="164" width="238" height="142" as="geometry"/></mxCell>
+        <mxCell id="webhook" value="3  Webhook&lt;br&gt;&lt;font style=&quot;font-size:16px;color:#59636e&quot;&gt;위험: 중복·변조 이벤트&lt;br&gt;경계: signature + payload hash&lt;/font&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#eef4ff;strokeColor=#2457d6;strokeWidth=2;fontSize=20;fontStyle=1;fontColor=#1f2328;align=left;spacingLeft=18;" vertex="1" parent="1"><mxGeometry x="596" y="164" width="238" height="142" as="geometry"/></mxCell>
+        <mxCell id="refund" value="4  환불 / Ledger&lt;br&gt;&lt;font style=&quot;font-size:16px;color:#59636e&quot;&gt;위험: 초과 환불·불균형&lt;br&gt;경계: 행 잠금 + reversal&lt;/font&gt;" style="rounded=1;arcSize=10;whiteSpace=wrap;html=1;fillColor=#effaf3;strokeColor=#18794e;strokeWidth=2;fontSize=20;fontStyle=1;fontColor=#1f2328;align=left;spacingLeft=18;" vertex="1" parent="1"><mxGeometry x="870" y="164" width="238" height="142" as="geometry"/></mxCell>
+        <mxCell id="db" value="PostgreSQL 정합성 경계&lt;br&gt;&lt;font style=&quot;font-size:16px;color:#59636e&quot;&gt;고유 제약 · transaction · 행 잠금 · 추가 전용 trigger&lt;/font&gt;" style="rounded=1;arcSize=8;whiteSpace=wrap;html=1;fillColor=#fff8e8;strokeColor=#c88719;strokeWidth=2;fontSize=19;fontStyle=1;fontColor=#4b390d;" vertex="1" parent="1"><mxGeometry x="274" y="388" width="612" height="94" as="geometry"/></mxCell>
+        <mxCell id="e1" style="endArrow=block;html=1;strokeColor=#59636e;strokeWidth=2;" edge="1" parent="1" source="key" target="usage"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e2" style="endArrow=block;html=1;strokeColor=#59636e;strokeWidth=2;" edge="1" parent="1" source="usage" target="webhook"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e3" style="endArrow=block;html=1;strokeColor=#59636e;strokeWidth=2;" edge="1" parent="1" source="webhook" target="refund"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e4" style="endArrow=block;html=1;strokeColor=#c88719;strokeWidth=2;dashed=1;" edge="1" parent="1" source="usage" target="db"><mxGeometry relative="1" as="geometry"/></mxCell>
+        <mxCell id="e5" style="endArrow=block;html=1;strokeColor=#c88719;strokeWidth=2;dashed=1;" edge="1" parent="1" source="webhook" target="db"><mxGeometry relative="1" as="geometry"/></mxCell>
+      </root>
+    </mxGraphModel>
+  </diagram>
+</mxfile>
