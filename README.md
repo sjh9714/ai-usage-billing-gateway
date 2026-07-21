@@ -2,134 +2,70 @@
 
 ![CI](https://github.com/sjh9714/ai-usage-billing-gateway/actions/workflows/ci.yml/badge.svg)
 
-> API Key 발급부터 사용량 적재, webhook 재전달, 환불 ledger까지 과금 경계에서 생기는 중복과 불일치를 재현한 Spring Boot 시뮬레이터입니다.
+**재시도가 중복 과금이 되지 않도록.**
+API Key 발급부터 사용량 계량, webhook, 정산 원장까지 —
+돈이 걸린 경계 4개의 정합성을 검증하는 멀티테넌트 과금 게이트웨이입니다.
 
-실제 AI provider나 PG를 연결한 서비스는 아닙니다. 과금 기능을 많이 나열하기보다, 같은 요청이 다시 와도 금액과 사용량이 한 번만 바뀌는지 테스트하는 데 초점을 맞췄습니다.
+`Java 21` `Spring Boot` `Spring Security` `PostgreSQL` `Redis` `JPA` `Flyway` `Testcontainers` `k6`
 
-## 무엇이 깨질 수 있는가
+![아키텍처 — API Key 인증, 멱등 계량, HMAC webhook, append-only ledger](docs/assets/architecture/overview-2026.svg)
 
-![API Key, usage retry, webhook, refund와 ledger의 위험 경계](docs/assets/architecture/billing-risk-map.png)
+## 핵심 결과
 
-1. **API Key**: 원문이 DB나 audit log에 남으면 저장소 유출이 곧 인증 정보 유출이 됩니다.
-2. **Usage retry**: 응답을 받지 못한 클라이언트가 다시 호출하면 사용량과 quota가 두 번 늘 수 있습니다.
-3. **Webhook**: 같은 provider event가 재전달되거나, 같은 ID에 다른 payload가 오면 결제 상태가 어긋날 수 있습니다.
-4. **Refund / Ledger**: 동시에 들어온 환불이 결제 금액을 넘거나 원장 차변·대변이 맞지 않을 수 있습니다.
+### 1. 중복 계량 방지 — 체크 150/150
 
-[편집 가능한 diagrams.net 원본](docs/assets/architecture/billing-risk-map.drawio)과 [그림 설명](docs/ARCHITECTURE.md)을 함께 보관합니다.
+- **문제** — 클라이언트 재시도·네트워크 중복 전송이 그대로 중복 과금으로 이어질 수 있다.
+- **해결** — 사용량 기록에 Idempotency-Key 강제(같은 키 재요청 = 같은 결과, 같은 키 다른 본문 = conflict),
+  조직 단위 쿼터·rate limit 결합.
+- **결과** — k6 혼합 시나리오(게이트웨이 70% · 계량 20% · 인보이스 5% · webhook 5%) 3회 반복에서
+  체크 150/150 통과 · HTTP 실패 0건 · 중복 계량 0건. → [PERF_RESULT](docs/PERF_RESULT.md)
 
-## 설계한 네 가지 경계
+### 2. webhook은 재전달·위조가 전제 조건
 
-| 경계 | 판단 | 재현되는 결과 |
-| --- | --- | --- |
-| API Key | 원문은 생성 응답에서만 반환하고 DB에는 prefix와 hash만 저장 | 목록 응답과 DB에 원문이 남지 않음 |
-| Usage | `organization + idempotency key`로 reserve하고 request hash를 비교 | 같은 payload는 기존 event, 다른 payload는 `409` |
-| Webhook | signature 검증 뒤 `providerEventId + payload hash`로 duplicate와 conflict 분리 | 재전달은 payment와 audit를 늘리지 않음 |
-| Refund / Ledger | invoice row를 잠그고 captured balance 안에서 append-only reversal 기록 | 병렬 환불 합계가 결제 금액을 넘지 않고 ledger group이 balance를 유지 |
+- **문제** — PG webhook은 같은 이벤트가 두 번 오고, 서명 없는 요청은 위조일 수 있다.
+- **해결** — HMAC 서명 검증 + `providerEventId` 기반 중복 제거.
+- **결과** — duplicate delivery가 결제 상태를 두 번 바꾸지 않음을 통합 테스트와 k6 branch로 검증.
 
-조직 경계가 섞이지 않도록 organization-scoped API마다 membership을 확인합니다. 다른 조직의 ID를 알아도 조회할 수 없는 시나리오를 별도 통합 테스트로 고정했습니다.
+### 3. 원장은 덮어쓰지 않는다
 
-## 요청이 다시 왔을 때
+- **문제** — 환불·조정이 섞이면 "지금 잔액이 왜 이 값인지" 추적할 수 없게 된다.
+- **해결** — 잔액 UPDATE 대신 모든 금액 변화를 append-only ledger에 기록. 환불도 반대 방향 엔트리.
+  감사 로그로 이력화.
+- **결과** — 환불 흐름 포함 원장 정합성을 Testcontainers 통합 테스트로 고정.
 
-### 1. Gateway와 명시적 사용량 적재
+### 4. 테넌트 격리
 
-```text
-X-API-Key + Idempotency-Key
-  → API Key hash 인증
-  → 기존 request hash 확인
-  → usage event와 월별 quota counter를 같은 transaction에서 기록
-  → 동일 retry는 기존 결과 반환
-```
-
-Gateway retry key에는 `gateway:` scope를 붙여 `POST /api/usage/events`의 key와 분리합니다. 같은 key와 같은 payload는 duplicate로 수렴하고, payload가 바뀌면 conflict로 거절합니다. 이는 DB constraint를 이용한 idempotent storage이며 분산 시스템 전체의 exactly-once 처리를 뜻하지 않습니다.
-
-### 2. 결제 Webhook과 환불
-
-```text
-HMAC signature
-  → provider event reserve
-  → invoice amount·currency·captured balance 확인
-  → payment 상태 변경
-  → append-only ledger와 audit 기록
-```
-
-같은 event가 다시 오면 기존 처리를 돌려줍니다. 같은 event ID에 다른 payload가 오면 `409`로 중단합니다. 환불은 invoice row를 잠근 뒤 이미 환불된 금액을 포함해 확인하며, 각 부분 환불은 원 결제 ledger group을 가리키는 별도 reversal group으로 남깁니다.
-
-## 대표 근거
-
-아래 링크는 문서 변경 전 merge SHA에 고정되어 있습니다. README가 바뀌어도 검증한 코드와 테스트가 움직이지 않습니다.
-
-| 확인할 질문 | 공개 테스트 |
-| --- | --- |
-| 다른 organization의 데이터를 읽을 수 있는가 | [Cross-tenant 접근 거부][tenant-test] |
-| API Key 원문이 DB와 목록에 남는가 | [원문 1회 반환·hash 저장][api-key-test] |
-| Gateway retry가 usage와 quota를 두 번 늘리는가 | [Gateway idempotency][gateway-retry-test] |
-| 같은 usage key에 다른 payload가 오면 어떻게 되는가 | [Duplicate와 conflict 분리][usage-idempotency-test] |
-| Webhook 재전달이 payment와 audit를 늘리는가 | [Webhook duplicate 수렴][webhook-test] |
-| 부분 환불은 원 ledger를 어떻게 되돌리는가 | [별도 balanced reversal group][partial-refund-test] |
-| 병렬 환불이 captured amount를 넘을 수 있는가 | [동시 환불 상한][parallel-refund-test] |
-
-전체 테스트와 k6 artifact의 해석 경계는 [`docs/TESTING.md`](docs/TESTING.md)에 있습니다.
+- **문제** — 한 조직의 API Key가 다른 조직 데이터에 닿으면 안 된다.
+- **해결** — API Key는 해시만 저장, 모든 조회·기록 경로를 조직 스코프로 격리.
+- **결과** — 교차 테넌트 접근 차단을 통합 테스트로 검증.
 
 ## 실행
-
-Java 21과 Docker가 필요합니다.
 
 ```bash
 docker compose up -d
 ./gradlew bootRun
+./gradlew test                          # Testcontainers 통합 테스트
+
+# k6 혼합 시나리오 (사전 seed 절차는 PERF_RESULT 참고)
+BASE_URL=http://localhost:8080 API_KEY=<rawApiKey> K6_VUS=1 K6_DURATION=30s \
+  k6 run k6/mixed-usage-test.js
 ```
-
-통합 테스트는 PostgreSQL과 Redis Testcontainers를 사용합니다.
-
-```bash
-./gradlew test --no-daemon
-./gradlew build --no-daemon
-```
-
-핵심 API:
-
-| 목적 | 요청 |
-| --- | --- |
-| 사용자 인증 | `POST /api/auth/signup`, `POST /api/auth/login` |
-| API Key 생성·폐기 | `/api/organizations/{orgId}/api-keys` |
-| Gateway retry 시뮬레이션 | `POST /v1/gateway/mock-completion` |
-| 사용량 적재 | `POST /api/usage/events` |
-| Invoice 생성 | `POST /api/organizations/{orgId}/invoices/generate` |
-| Mock payment webhook | `POST /api/webhooks/payments` |
-
-요청 형식과 세부 정책은 [`docs/DESIGN.md`](docs/DESIGN.md)를 참고하세요.
-
-## 기술
-
-- Java 21, Spring Boot, Spring Security
-- PostgreSQL, Flyway, Spring Data JPA
-- Redis
-- JUnit 5, Testcontainers
-- Docker Compose, Gradle Kotlin DSL
 
 ## 문서
 
 | 문서 | 내용 |
 | --- | --- |
-| [`docs/ARCHITECTURE.md`](docs/ARCHITECTURE.md) | 네 위험 경계와 데이터 흐름 |
-| [`docs/DESIGN.md`](docs/DESIGN.md) | tenant, idempotency, quota, webhook, ledger 상세 정책 |
-| [`docs/TESTING.md`](docs/TESTING.md) | 테스트와 주장 연결 |
-| [`docs/RUNBOOK.md`](docs/RUNBOOK.md) | 로컬 장애 확인과 대응 절차 |
-| [`docs/PERF_RESULT.md`](docs/PERF_RESULT.md) | 부하 artifact와 성능 주장 경계 |
-| [`docs/LIMITATIONS.md`](docs/LIMITATIONS.md) | 구현하지 않았거나 주장하지 않는 범위 |
+| [PERF_RESULT](docs/PERF_RESULT.md) | 검증 결과와 claim boundary — 벤치마크 승격 조건 포함 |
+| [ARCHITECTURE](docs/ARCHITECTURE.md) | 구조와 설계 결정 |
+| [TESTING](docs/TESTING.md) | 테스트 전략 |
+| [RUNBOOK](docs/RUNBOOK.md) | 운영 절차 |
+| [LIMITATIONS](docs/LIMITATIONS.md) | 한계 |
+| [LEGACY_README](docs/LEGACY_README.md) | 이전 상세 README (전체 서사) |
 
-## 이 저장소가 주장하지 않는 것
+## 주장하지 않는 것
 
-- 실제 AI provider 호출 또는 실제 PG 연동
-- 회계 기준을 충족하는 원장·정산 시스템
-- production 배포, 운영 사용자, throughput·latency·SLO
-- distributed invoice scheduler와 quota reconciliation 운영 체계
-- local k6 실행 결과를 production 성능으로 일반화한 수치
-
-[tenant-test]: https://github.com/sjh9714/ai-usage-billing-gateway/blob/7bb677447b01573d3b294215d184b3675872b041/src/test/java/io/github/sungjh/aiusagebillinggateway/AuthTenantSecurityIT.java#L32-L41
-[api-key-test]: https://github.com/sjh9714/ai-usage-billing-gateway/blob/7bb677447b01573d3b294215d184b3675872b041/src/test/java/io/github/sungjh/aiusagebillinggateway/ApiKeyUsageQuotaIT.java#L23-L42
-[gateway-retry-test]: https://github.com/sjh9714/ai-usage-billing-gateway/blob/7bb677447b01573d3b294215d184b3675872b041/src/test/java/io/github/sungjh/aiusagebillinggateway/ApiKeyUsageQuotaIT.java#L78-L110
-[usage-idempotency-test]: https://github.com/sjh9714/ai-usage-billing-gateway/blob/7bb677447b01573d3b294215d184b3675872b041/src/test/java/io/github/sungjh/aiusagebillinggateway/ApiKeyUsageQuotaIT.java#L214-L253
-[webhook-test]: https://github.com/sjh9714/ai-usage-billing-gateway/blob/7bb677447b01573d3b294215d184b3675872b041/src/test/java/io/github/sungjh/aiusagebillinggateway/BillingPaymentLedgerAuditIT.java#L81-L138
-[partial-refund-test]: https://github.com/sjh9714/ai-usage-billing-gateway/blob/7bb677447b01573d3b294215d184b3675872b041/src/test/java/io/github/sungjh/aiusagebillinggateway/BillingPaymentLedgerAuditIT.java#L343-L437
-[parallel-refund-test]: https://github.com/sjh9714/ai-usage-billing-gateway/blob/7bb677447b01573d3b294215d184b3675872b041/src/test/java/io/github/sungjh/aiusagebillinggateway/BillingPaymentLedgerAuditIT.java#L499-L591
+- **처리량·지연시간 벤치마크 수치를 주장하지 않습니다.** 공개 가능한 production benchmark가
+  없음을 [PERF_RESULT](docs/PERF_RESULT.md)에 명시했으며, 이 README의 수치는 전부
+  동작 검증(불변식) 결과입니다.
+- webhook branch는 duplicate delivery/idempotency 검증이며 fresh payment throughput이 아닙니다.
+- 합성 수치나 추정 벤치마크는 추가하지 않습니다.
